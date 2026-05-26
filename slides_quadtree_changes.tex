@@ -1,0 +1,379 @@
+\documentclass{beamer}
+\usetheme{Madrid}
+\usecolortheme{default}
+
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{shapes.geometric, arrows.meta, positioning, fit, backgrounds}
+\usepackage{xcolor}
+\usepackage{amsmath}
+
+\lstset{
+  language=C++,
+  basicstyle=\ttfamily\scriptsize,
+  keywordstyle=\color{blue}\bfseries,
+  commentstyle=\color{gray}\itshape,
+  stringstyle=\color{teal},
+  breaklines=true,
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  tabsize=2,
+  showstringspaces=false,
+}
+
+\title{Quadtree Visited-Location Map}
+\subtitle{Added Functionality --- QuadTree-CPFA}
+\author{}
+\date{May 2026}
+
+% -----------------------------------------------------------------------
+\begin{document}
+
+\begin{frame}
+  \titlepage
+\end{frame}
+
+% -----------------------------------------------------------------------
+\begin{frame}{Overview of Changes}
+  \textbf{Goal:} Maintain a shared spatial map in the nest that records
+  everywhere robots have been, rebuilt every 5 simulation seconds.
+
+  \bigskip
+  \begin{columns}[T]
+    \column{0.48\textwidth}
+    \textbf{New files}
+    \begin{itemize}
+      \item \texttt{QuadTree.h}
+      \item \texttt{QuadTree.cpp}
+    \end{itemize}
+
+    \column{0.48\textwidth}
+    \textbf{Modified files}
+    \begin{itemize}
+      \item \texttt{QuadT\_loop\_functions.h}
+      \item \texttt{QuadT\_loop\_functions.cpp}
+      \item \texttt{QuadT\_controller.cpp}
+      \item \texttt{CMakeLists.txt}
+    \end{itemize}
+  \end{columns}
+
+  \bigskip
+  \begin{block}{Data flow (one sentence)}
+    Robots deposit travel waypoints on nest arrival
+    $\;\rightarrow\;$ Loop functions insert them into a quadtree every 5~s
+    $\;\rightarrow\;$ Floor is recolored; controllers can query unvisited areas.
+  \end{block}
+\end{frame}
+
+% -----------------------------------------------------------------------
+\begin{frame}{Architecture Diagram}
+  \centering
+  \begin{tikzpicture}[
+      node distance=1.6cm and 2.2cm,
+      box/.style={rectangle, rounded corners, draw, fill=blue!10,
+                  minimum width=3cm, minimum height=0.8cm, align=center,
+                  font=\small},
+      newbox/.style={rectangle, rounded corners, draw=teal, fill=teal!15,
+                  minimum width=3cm, minimum height=0.8cm, align=center,
+                  font=\small, thick},
+      arr/.style={-{Stealth}, thick},
+      newarr/.style={-{Stealth}, thick, teal},
+    ]
+    \node[box]    (ctrl)  {QuadT\_controller\\(robot)};
+    \node[box]    (lf)    [right=of ctrl] {QuadT\_loop\_functions\\(nest)};
+    \node[newbox] (buf)   [below=of lf]  {VisitedWaypointBuffer\\(vector\textless CVector2\textgreater)};
+    \node[newbox] (qt)    [below=of buf] {NestQuadTree\\(QuadTree*)};
+    \node[box]    (floor) [right=of qt]  {ARGoS Floor Entity\\(GetFloorColor)};
+
+    \draw[newarr] (ctrl) -- node[above,font=\tiny]{TrailToShare on\\nest arrival} (lf);
+    \draw[newarr] (lf)   -- node[right,font=\tiny]{append waypoints} (buf);
+    \draw[newarr] (buf)  -- node[right,font=\tiny]{Insert() every 5 s\\(PostStep)} (qt);
+    \draw[newarr] (qt)   -- node[above,font=\tiny]{IsVisited()} (floor);
+    \draw[newarr] (qt.west) -- ++(-1.2,0) |- node[left,font=\tiny]{IsAreaVisited()} (ctrl.south);
+  \end{tikzpicture}
+
+  \vspace{0.3em}
+  {\footnotesize Teal nodes / arrows = newly added code.}
+\end{frame}
+
+% -----------------------------------------------------------------------
+\begin{frame}[fragile]{New File: \texttt{QuadTree.h}}
+  \begin{columns}[T]
+    \column{0.55\textwidth}
+    \begin{lstlisting}
+class QuadTree {
+public:
+  struct AABB {
+    CVector2 center;
+    Real halfW, halfH;
+    bool Contains(CVector2 p) const;
+    bool Intersects(CVector2 c,
+                    Real r) const;
+  };
+
+  QuadTree(AABB boundary,
+           size_t capacity = 8);
+  ~QuadTree();
+
+  bool Insert(CVector2 point);
+  void Query(CVector2 center, Real r,
+    vector<CVector2>& out) const;
+  bool IsVisited(CVector2 pos,
+                 Real threshold) const;
+  void   Clear();
+  size_t Size() const;
+private:
+  void Subdivide();
+  ...
+};
+    \end{lstlisting}
+
+    \column{0.42\textwidth}
+    \textbf{Key design choices}
+    \begin{itemize}
+      \item Recursive subdivision when a node exceeds \texttt{capacity} (default 8) points
+      \item \texttt{AABB::Intersects} uses closest-point-on-box test for circle overlap
+      \item \texttt{IsVisited} short-circuits on first hit — no allocation
+      \item Fully owning tree: children deleted in destructor / \texttt{Clear()}
+    \end{itemize}
+  \end{columns}
+\end{frame}
+
+% -----------------------------------------------------------------------
+\begin{frame}[fragile]{\texttt{QuadTree.cpp} --- Insert \& Subdivide}
+  \begin{lstlisting}
+bool QuadTree::Insert(CVector2 point) {
+    if (!m_Boundary.Contains(point)) return false;
+
+    if (m_bDivided) {
+        // delegate to whichever child contains the point
+        if (m_NE->Insert(point)) { m_nTotalPoints++; return true; }
+        ... // NW, SE, SW
+    }
+
+    if (m_Points.size() < m_Capacity) {
+        m_Points.push_back(point);
+        m_nTotalPoints++;
+        return true;
+    }
+
+    Subdivide();                  // over capacity — split node
+    for (auto& p : m_Points)      // redistribute existing points
+        m_NE->Insert(p); ...
+    m_Points.clear();
+    ... // insert new point into child
+}
+
+void QuadTree::Subdivide() {
+    Real cx=..., cy=..., hw=halfW/2, hh=halfH/2;
+    m_NE = new QuadTree(AABB({cx+hw, cy+hh}, hw, hh), m_Capacity);
+    m_NW = ...; m_SE = ...; m_SW = ...;
+    m_bDivided = true;
+}
+  \end{lstlisting}
+\end{frame}
+
+% -----------------------------------------------------------------------
+\begin{frame}[fragile]{\texttt{QuadT\_loop\_functions.h} --- New Members}
+  \begin{lstlisting}
+// === NEW INCLUDE ===
+#include <source/QuadT/QuadTree.h>
+
+// === NEW PUBLIC METHOD ===
+bool IsAreaVisited(argos::CVector2 pos,
+                   argos::Real radius);
+
+// === NEW PROTECTED MEMBERS ===
+QuadTree*                    NestQuadTree;
+std::vector<argos::CVector2> VisitedWaypointBuffer;
+size_t                       QuadTreeUpdateTick;
+  \end{lstlisting}
+
+  \bigskip
+  \begin{itemize}
+    \item \texttt{NestQuadTree} — the live spatial map (pointer, initialized in \texttt{Init()})
+    \item \texttt{VisitedWaypointBuffer} — staging area; filled by controllers on nest arrival, flushed into the tree every 5~s
+    \item \texttt{QuadTreeUpdateTick} — next simulation tick at which \texttt{PostStep()} triggers a rebuild
+  \end{itemize}
+\end{frame}
+
+% -----------------------------------------------------------------------
+\begin{frame}[fragile]{\texttt{QuadT\_loop\_functions.cpp} --- Init}
+  \begin{lstlisting}
+void QuadT_loop_functions::Init(...) {
+    ...
+    // === NEW: create tree covering the full forage arena ===
+    size_t ticksPerSecond =
+        GetSimulator().GetPhysicsEngine("dyn2d")
+                      .GetInverseSimulationClockTick();
+    QuadTreeUpdateTick = 5 * ticksPerSecond;
+
+    delete NestQuadTree;
+    NestQuadTree = new QuadTree(
+        QuadTree::AABB(CVector2(0.0, 0.0),
+                       ArenaSize.GetX() / 2.0,
+                       ArenaSize.GetY() / 2.0));
+
+    VisitedWaypointBuffer.clear();
+    ...
+}
+  \end{lstlisting}
+
+  \begin{itemize}
+    \item Tree is centered at origin, half-extents match the arena
+    \item First rebuild fires 5 seconds after simulation start
+  \end{itemize}
+\end{frame}
+
+% -----------------------------------------------------------------------
+\begin{frame}[fragile]{\texttt{QuadT\_loop\_functions.cpp} --- PostStep (Rebuild)}
+  \begin{lstlisting}
+void QuadT_loop_functions::PostStep() {
+
+    if (GetSpace().GetSimulationClock() >= QuadTreeUpdateTick) {
+        if (NestQuadTree != nullptr
+                && !VisitedWaypointBuffer.empty()) {
+
+            for (const auto& wp : VisitedWaypointBuffer)
+                NestQuadTree->Insert(wp);
+
+            VisitedWaypointBuffer.clear();
+
+            // Tell ARGoS to re-call GetFloorColor for every tile
+            GetSpace().GetFloorEntity().SetChanged();
+
+            LOG << "[QuadTree] Map updated — total visited points: "
+                << NestQuadTree->Size() << endl;
+        }
+        size_t tps = GetSimulator().GetPhysicsEngine("dyn2d")
+                                   .GetInverseSimulationClockTick();
+        QuadTreeUpdateTick += 5 * tps;   // schedule next rebuild
+    }
+}
+  \end{lstlisting}
+
+  \begin{itemize}
+    \item Runs at every simulation step but only acts at 5-second boundaries
+    \item \texttt{SetChanged()} forces ARGoS to repaint the floor texture
+  \end{itemize}
+\end{frame}
+
+% -----------------------------------------------------------------------
+\begin{frame}[fragile]{\texttt{QuadT\_loop\_functions.cpp} --- Floor \& Query}
+  \begin{lstlisting}
+// === CHANGED: floor color reflects visited areas ===
+CColor QuadT_loop_functions::GetFloorColor(
+        const CVector2& c_pos_on_floor) {
+
+    if (NestQuadTree != nullptr &&
+        NestQuadTree->IsVisited(c_pos_on_floor,
+                                FoodRadius * 3.0))
+        return CColor(210, 210, 210);  // light gray = visited
+
+    return CColor::WHITE;              // white = unvisited
+}
+
+// === NEW: public API for controllers ===
+bool QuadT_loop_functions::IsAreaVisited(
+        CVector2 pos, Real radius) {
+    if (NestQuadTree == nullptr) return false;
+    return NestQuadTree->IsVisited(pos, radius);
+}
+  \end{lstlisting}
+
+  \begin{itemize}
+    \item Query radius = $3 \times \texttt{FoodRadius} \approx 0.15$~m (matches food grid spacing)
+    \item \texttt{IsAreaVisited} is the hook for future controller search-bias logic
+  \end{itemize}
+\end{frame}
+
+% -----------------------------------------------------------------------
+\begin{frame}[fragile]{\texttt{QuadT\_controller.cpp} --- Deposit on Nest Arrival}
+  \begin{lstlisting}
+void QuadT_controller::Returning() {
+    if (IsInTheNest()) {
+        ...
+        if (isHoldingFood) {
+            num_targets_collected++;
+            LoopFunctions->currNumCollectedFood++;
+            LoopFunctions->setScore(num_targets_collected);
+
+            // === NEW: deposit travel waypoints into the shared buffer ===
+            for (const auto& wp : TrailToShare)
+                LoopFunctions->VisitedWaypointBuffer.push_back(wp);
+
+            // also record the nest position itself
+            LoopFunctions->VisitedWaypointBuffer
+                          .push_back(GetPosition());
+
+            if (poissonCDF_pLayRate > r1 && updateFidelity) {
+                ... // existing pheromone logic unchanged
+            }
+            TrailToShare.clear();   // existing clear, unchanged
+        }
+        ...
+    }
+}
+  \end{lstlisting}
+\end{frame}
+
+% -----------------------------------------------------------------------
+\begin{frame}[fragile]{\texttt{CMakeLists.txt} --- Build Integration}
+  \begin{lstlisting}[language={}]
+# === CHANGED: QuadTree sources added to loop_functions target ===
+add_library(QuadT_loop_functions SHARED
+    QuadT_loop_functions.h
+    QuadT_loop_functions.cpp
+    QuadT_qt_user_functions.h
+    QuadT_qt_user_functions.cpp
+    QuadTree.h        # NEW
+    QuadTree.cpp      # NEW
+)
+  \end{lstlisting}
+
+  \bigskip
+  \begin{itemize}
+    \item No new CMake target — \texttt{QuadTree} compiles into the existing
+          \texttt{libQuadT\_loop\_functions.so}
+    \item No additional link dependencies needed (pure C++ / ARGoS math only)
+  \end{itemize}
+\end{frame}
+
+% -----------------------------------------------------------------------
+\begin{frame}{Summary of Changes}
+  \centering
+  \small
+  \begin{tabular}{llp{5.5cm}}
+    \hline
+    \textbf{File} & \textbf{Change} & \textbf{What it does} \\
+    \hline
+    \texttt{QuadTree.h/.cpp}              & \textcolor{teal}{New}      & 2D point quadtree: Insert, Query, IsVisited, Clear \\
+    \texttt{loop\_functions.h}            & \textcolor{orange}{Modified} & Include QuadTree; add NestQuadTree, buffer, update tick, IsAreaVisited \\
+    \texttt{loop\_functions.cpp} Init     & \textcolor{orange}{Modified} & Create tree sized to arena; set 5-s update tick \\
+    \texttt{loop\_functions.cpp} PostStep & \textcolor{orange}{Modified} & Flush buffer $\to$ tree every 5 s; invalidate floor \\
+    \texttt{loop\_functions.cpp} GetFloorColor & \textcolor{orange}{Modified} & Gray tiles where robots have been \\
+    \texttt{loop\_functions.cpp} Reset    & \textcolor{orange}{Modified} & Clear tree \& buffer on simulation reset \\
+    \texttt{controller.cpp} Returning     & \textcolor{orange}{Modified} & Deposit TrailToShare into buffer on nest arrival \\
+    \texttt{CMakeLists.txt}               & \textcolor{orange}{Modified} & Add QuadTree.h/cpp to loop\_functions target \\
+    \hline
+  \end{tabular}
+\end{frame}
+
+% -----------------------------------------------------------------------
+\begin{frame}{Future Work}
+  \begin{itemize}
+    \item \textbf{Search bias} --- use \texttt{IsAreaVisited()} in
+          \texttt{SetRandomSearchLocation()} to prefer unvisited target
+          positions (stub already exposed via public API)
+    \item \textbf{Density heat-map} --- store visit \emph{counts} per cell
+          and render a gradient floor coloring scaled to local density
+    \item \textbf{Decay} --- age-weight stored waypoints and remove stale
+          points (analogous to pheromone decay) to allow the map to ``forget''
+    \item \textbf{Intra-swarm sharing} --- broadcast map snapshots between
+          robots when they are within communication range, not only on
+          nest arrival
+  \end{itemize}
+\end{frame}
+
+\end{document}

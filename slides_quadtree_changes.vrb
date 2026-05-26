@@ -1,0 +1,19 @@
+\frametitle{\texttt {CMakeLists.txt} --- Build Integration}
+\begin{lstlisting}[language={}]
+# === CHANGED: QuadTree sources added to loop_functions target ===
+add_library(QuadT_loop_functions SHARED
+    QuadT_loop_functions.h
+    QuadT_loop_functions.cpp
+    QuadT_qt_user_functions.h
+    QuadT_qt_user_functions.cpp
+    QuadTree.h        # NEW
+    QuadTree.cpp      # NEW
+)
+  \end{lstlisting}
+
+  \bigskip
+  \begin{itemize}
+    \item No new CMake target — \texttt{QuadTree} compiles into the existing
+          \texttt{libQuadT\_loop\_functions.so}
+    \item No additional link dependencies needed (pure C++ / ARGoS math only)
+  \end{itemize}

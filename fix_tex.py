@@ -1,0 +1,5 @@
+data = open('slides_quadtree_changes.tex', 'rb').read()
+data = data.replace('Map updated \xe2\x80\x94 total'.encode(), b'Map updated -- total')
+data = data.replace('No new CMake target \xe2\x80\x94'.encode(), b'No new CMake target --')
+open('slides_quadtree_changes.tex', 'wb').write(data)
+print("Done")

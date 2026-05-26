@@ -6,5 +6,6 @@ endif()
 add_subdirectory(Base)
 add_subdirectory(Cluster)
 add_subdirectory(CPFA)
+add_subdirectory(QuadT)
 
 
